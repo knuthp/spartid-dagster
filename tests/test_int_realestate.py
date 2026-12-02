@@ -1,4 +1,4 @@
-from spartid_dagster.defs.realestate import fetch_property_data
+from spartid_dagster.defs.realestate import fetch_property_data, process_data
 
 
 def test_fetch_property_data():
@@ -11,3 +11,18 @@ def test_fetch_property_data():
     assert data is not None
     assert isinstance(data, list)
     assert 40 < len(data) < 5_000
+
+
+
+def test_process_data():
+    # Sample data structure based on the expected API response
+    sample_data = fetch_property_data("2025-01-01", "2025-02-01", "budsti")
+
+    df = process_data(sample_data)
+
+    assert df is not None
+    assert not df.empty
+    assert {"id", "sellers", "buyers", "geometry_geom"} in set(df.columns)
+    assert df.loc[0, "sellers"] == '[{"name": "Seller A"}, {"name": "Seller B"}]'
+    assert df.loc[0, "buyers"] == '[{"name": "Buyer A"}]'
+    assert df.loc[0, "geometry_geom"] == "POINT(1 1)"

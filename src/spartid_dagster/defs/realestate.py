@@ -2,7 +2,6 @@ from huggingface_hub import HfApi
 import os
 from pathlib import Path
 import logging
-import json
 import requests
 import pandas as pd
 import dagster as dg
@@ -13,7 +12,8 @@ BASE_URL = "https://services.api.no/api/acies/v1/custom/PropcloudLegacyTransacti
 
 monthly_partitions = dg.MonthlyPartitionsDefinition(
     start_date="2025-01-01",
-    timezone="Europe/Oslo"
+    timezone="Europe/Oslo",
+    end_offset=1,
 )
 
 newspaper_partitions = dg.StaticPartitionsDefinition(["budsti", "smaale", "laagen", "dramti", "avisao", ])
@@ -72,47 +72,35 @@ def fetch_property_data(start_date: str, end_date: str, newspaper: str):
         return None
 
 
-def process_and_save_data(data, postfix: str, newspaper: str):
-    # Extract records (adjust key if the JSON wrapper uses a specific root key like 'data' or 'results')
-    # If the API returns a direct list or a dictionary with items:
-    records = (
-        data.get("results", data) if isinstance(data, dict) else data
-    )
+def save_df(df: pd.DataFrame, newspaper: str, year: str, postfix: str):
+    # Save to file
+    parquet_filename = local_filename(newspaper, year, postfix)  # e.g., /tmp/realestate/newspaper=smaale/year=2025/re_2025-01.parquet
+    parquet_filename.parent.mkdir(exist_ok=True, parents=True)
+    df.to_parquet(parquet_filename, index=False)
+    print(f"Saved flattened dataset to '{parquet_filename}' ({len(df)} rows)")
 
+def process_data(records: list[dict]):
     if not records:
         print("No records found in the API response.")
         return
 
     print(f"Successfully retrieved {len(records)} records.")
 
-    # Flatten nested structures (e.g., buyerList, sellerList, geometry) for CSV export
+    # Flatten nested structures
     flattened_records = []
     for item in records:
         row = item.copy()
 
-        # Convert lists to JSON strings so pandas can handle them in a flat CSV
-        if "sellerList" in row and isinstance(row["sellerList"], list):
-            row["sellers"] = json.dumps(row["sellerList"], ensure_ascii=False)
-            del row["sellerList"]
-
-        if "buyerList" in row and isinstance(row["buyerList"], list):
-            row["buyers"] = json.dumps(row["buyerList"], ensure_ascii=False)
-            del row["buyerList"]
-
         if "geometry" in row and isinstance(row["geometry"], dict):
-            row["geometry_geom"] = row["geometry"].get("geom", "")
+            row["lat"] = row["geometry"].get("y", "")
+            row["lon"] = row["geometry"].get("x", "")
             del row["geometry"]
 
         flattened_records.append(row)
 
     # Convert to Pandas DataFrame
-    df = pd.DataFrame(flattened_records)
+    return pd.DataFrame(flattened_records)
 
-    # Save to file
-    parquet_filename = Path("/tmp") / newspaper / f"re_{postfix}.parquet"
-    parquet_filename.parent.mkdir(exist_ok=True, parents=True)
-    df.to_parquet(parquet_filename, index=False)
-    print(f"Saved flattened dataset to '{parquet_filename}' ({len(df)} rows)")
 
 
 @dg.asset(partitions_def=multi_partitions_def, group_name="RealEstate")
@@ -120,6 +108,8 @@ def fetch_amedia_property(context: dg.AssetExecutionContext) -> dg.MaterializeRe
     partition_keys = context.partition_key.keys_by_dimension
     newspaper = partition_keys["newspaper"]
     time_window = context.partition_time_window
+    year = time_window.start.strftime("%Y")
+
     date_pattern = "%Y-%m-%d"
     start_date = time_window.start.strftime(date_pattern)
     end_date = time_window.end.strftime(date_pattern)
@@ -127,12 +117,20 @@ def fetch_amedia_property(context: dg.AssetExecutionContext) -> dg.MaterializeRe
     raw_data = fetch_property_data(start_date, end_date, newspaper)
     if not raw_data:
         raise Exception(f"No data returned for {newspaper} from {start_date} to {end_date}")
-    process_and_save_data(raw_data, start_date[:-3], newspaper)
+    year_month = time_window.start.strftime("%Y-%m")
+    df = process_data(raw_data)
+    save_df(df,  newspaper, year, year_month)
 
     return dg.MaterializeResult(
         metadata={"dagster/row_count": len(raw_data)},
     )
 
+def hive_partioned_path(newspaper, year, postfix):
+    return f"newspaper={newspaper}/year={year}/re_{postfix}.parquet"
+
+
+def local_filename(newspaper, year, postfix):
+    return Path("/tmp/realestate/") / hive_partioned_path(newspaper, year, postfix)
 
 @dg.asset(
     deps=[fetch_amedia_property],
@@ -145,9 +143,10 @@ def upload_re_hf_bucket(context: dg.AssetExecutionContext) -> dg.MaterializeResu
     time_window = context.partition_time_window
     date_pattern = "%Y-%m"
     postfix = time_window.start.strftime(date_pattern)
+    year = time_window.start.strftime("%Y")
 
-    path_in_repo = f"{newspaper}/re_{postfix}.parquet"     # The name the file will have in HF
-    file_path = f"/tmp/{path_in_repo}"
+    path_in_repo = f"raw/{hive_partioned_path(newspaper, year, postfix)}"     # The name the file will have in HF
+    file_path = local_filename(newspaper, year, postfix)  # The local file path to upload
     repo_id = "knuthp/realestate"
 
     # 1. Verify local file exists
@@ -186,6 +185,7 @@ if __name__ == "__main__":
     newspaper = "smaale"
     raw_data = fetch_property_data(start_date, end_date, newspaper)
     if raw_data:
-        process_and_save_data(raw_data, start_date[:-3], newspaper)
+        df = process_data(raw_data)
+        save_df(df, start_date[:-3], newspaper)
     else:
         print("Error no data")
