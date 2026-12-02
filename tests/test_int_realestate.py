@@ -1,4 +1,6 @@
-from spartid_dagster.defs.realestate import fetch_property_data, process_data
+import duckdb
+
+from spartid_dagster.defs.realestate import fetch_property_data, process_data, deduplicate_raw
 
 
 def test_fetch_property_data():
@@ -26,3 +28,11 @@ def test_process_data():
     assert df.loc[0, "sellers"] == '[{"name": "Seller A"}, {"name": "Seller B"}]'
     assert df.loc[0, "buyers"] == '[{"name": "Buyer A"}]'
     assert df.loc[0, "geometry_geom"] == "POINT(1 1)"
+
+
+def test_deduplicate():
+    hf_path = "hf://buckets/knuthp/realestate/raw/**/*.parquet"
+    con = duckdb.connect(database=':memory:')
+
+    df = deduplicate_raw(con, hf_path)
+    assert len(df) == len(df.drop_duplicates(subset=["saleId"]))

@@ -1,3 +1,4 @@
+import duckdb
 from huggingface_hub import HfApi
 import os
 from pathlib import Path
@@ -178,6 +179,55 @@ def upload_re_hf_bucket(context: dg.AssetExecutionContext) -> dg.MaterializeResu
         context.log.error(f"Failed to upload to Hugging Face: {str(e)}")
         raise dg.Failure(f"Upload failed: {e}")
 
+def deduplicate_raw(con: duckdb.DuckDBPyConnection, hf_path: str)-> pd.DataFrame:
+    con.execute(
+        """
+        -- Once per machine: allow HF extension repo and install
+        SET allow_extension_repositories = 'allowed';
+        CREATE OR REPLACE EXTENSION REPOSITORY hf_repo
+            WITH PREFIX 'https://hf.co/buckets/duckdb-extensions/builds/resolve';
+        INSTALL hf FROM hf_repo;
+
+        -- Per session: load extension and authenticate (uses ~/.cache/huggingface/token or HF_TOKEN)
+        SET allow_extension_repositories = 'allowed';
+        CREATE OR REPLACE EXTENSION REPOSITORY hf_repo
+            WITH PREFIX 'https://hf.co/buckets/duckdb-extensions/builds/resolve';
+        LOAD hf FROM hf_repo;
+        """)
+
+    df = con.query(f"""
+        SELECT DISTINCT ON (saleId)
+        *
+        FROM read_parquet(
+            '{hf_path}',
+            hive_partitioning = true
+        )
+        WHERE price IS NOT NULL
+    """).df()
+    return df
+
+
+@dg.asset(group_name="RealEstate")
+def deduplicate_realestate(context: dg.AssetExecutionContext) -> dg.MaterializeResult:
+    hf_path = "hf://buckets/knuthp/realestate/raw/**/*.parquet"
+    context.log.info(f"Processing deduplication for {hf_path}")
+    con = duckdb.connect(database=':memory:')
+    df = deduplicate_raw(con, hf_path)
+    con.register("deduplicated_realestate", df)
+    context.log.info(f"Deduplicated dataset has {len(df)} rows.")
+    con.execute(
+        """
+        COPY (
+            SELECT * FROM deduplicated_realestate
+        )
+        TO 'hf://buckets/knuthp/realestate/realestate_clean.parquet' (
+            FORMAT PARQUET,
+        );
+        """
+    )
+    return dg.MaterializeResult(
+        metadata={"dagster/row_count": len(df)},
+    )
 
 if __name__ == "__main__":
     start_date = "2026-10-01"
